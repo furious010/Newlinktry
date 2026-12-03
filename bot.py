@@ -12,6 +12,12 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeVideo
 
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    IMPERSONATE = ImpersonateTarget.from_str("chrome")
+except Exception:
+    IMPERSONATE = None
+
 # Values Render ke Environment variables se aayengi
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -71,6 +77,9 @@ def download(url, folder):
             "extractor_args": {"generic": {"impersonate": [""]}},
             "max_filesize": MAX_BYTES,
         }
+        if IMPERSONATE:
+            opts["impersonate"] = IMPERSONATE
+
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
