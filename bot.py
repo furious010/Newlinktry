@@ -12,7 +12,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeVideo
 
-# Values Render ke Environment variables se aayengi (code mein kuch mat likhna)
+# Values Render ke Environment variables se aayengi
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
@@ -68,6 +68,7 @@ def download(url, folder):
             "ffmpeg_location": FFMPEG,
             "noplaylist": True,
             "quiet": True,
+            "extractor_args": {"generic": {"impersonate": [""]}},
             "max_filesize": MAX_BYTES,
         }
         with YoutubeDL(opts) as ydl:
