@@ -4,8 +4,9 @@ import glob
 import asyncio
 import tempfile
 import threading
+import subprocess
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import imageio_ffmpeg
 from yt_dlp import YoutubeDL
@@ -13,7 +14,13 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeVideo
 
-# Values Render ke Environment variables se aayengi (code mein kuch mat likhna)
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    IMPERSONATE = ImpersonateTarget.from_str("chrome")
+except Exception:
+    IMPERSONATE = None
+
+# Values Render ke Environment variables se aayengi
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
@@ -25,6 +32,16 @@ HEIGHTS = [None, 1080, 720, 480, 360]  # None = original/best quality
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 LOCK = asyncio.Semaphore(1)
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+MEDIA_RE = re.compile(
+    r"""(?:https?:)?//[^\s"'\\<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'\\<>]*)?""", re.I
+)
+FILE_RE = re.compile(r"""file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", re.I)
+B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
 class Ping(BaseHTTPRequestHandler):
@@ -48,7 +65,9 @@ def run_health_server():
     HTTPServer(("0.0.0.0", port), Ping).serve_forever()
 
 
-def ytdlp_download(url, folder, headers=None):
+# ---------------- normal yt-dlp download ----------------
+
+def ytdlp_download(url, folder, headers=None, use_impersonate=True):
     last = len(HEIGHTS) - 1
     for i, h in enumerate(HEIGHTS):
         for f in glob.glob(f"{folder}/*"):
@@ -69,8 +88,14 @@ def ytdlp_download(url, folder, headers=None):
             "ffmpeg_location": FFMPEG,
             "noplaylist": True,
             "quiet": True,
+            "extractor_args": {"generic": {"impersonate": [""]}},
             "max_filesize": MAX_BYTES,
         }
+        if IMPERSONATE and use_impersonate:
+            opts["impersonate"] = IMPERSONATE
+        if headers:
+            opts["http_headers"] = headers
+
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
@@ -86,29 +111,33 @@ def ytdlp_download(url, folder, headers=None):
     raise Exception(f"Video is too large, even lowest quality is over {MAX_MB} MB.")
 
 
-UA = (
-    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-)
-MEDIA_RE = re.compile(
-    r"""(?:https?:)?//[^\s"'\\<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'\\<>]*)?""", re.I
-)
-FILE_RE = re.compile(r"""file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", re.I)
-B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# ---------------- fallback for hidden players (Lulu etc.) ----------------
+
+def http_get(url, headers, timeout=60):
+    """Returns (status_code, bytes). Uses Chrome-like TLS when curl_cffi exists."""
+    try:
+        from curl_cffi import requests as cr
+    except ImportError:
+        cr = None
+    if cr:
+        r = cr.get(url, headers=headers, impersonate="chrome", timeout=timeout)
+        return r.status_code, r.content
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
 
 
 def fetch(url, referer=None):
     headers = {"User-Agent": UA}
     if referer:
         headers["Referer"] = referer
-    try:
-        from curl_cffi import requests as cr
-        r = cr.get(url, headers=headers, impersonate="chrome", timeout=30)
-        return r.text
-    except ImportError:
-        import urllib.request
-        req = urllib.request.Request(url, headers=headers)
-        return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+    status, body = http_get(url, headers, timeout=30)
+    return body.decode("utf-8", "ignore")
 
 
 def unpack(source):
@@ -150,7 +179,7 @@ def find_media(text, base):
 
 
 def resolve_embedded(page_url):
-    """Fallback: find the real video link hidden inside the page or its player iframe."""
+    """Find the real video link hidden inside the page or its player iframe."""
     try:
         html = fetch(page_url)
     except Exception:
@@ -169,11 +198,95 @@ def resolve_embedded(page_url):
     for src, text in pages:
         media = find_media(text, src) or find_media(unpack(text), src)
         if media:
-            return media, {"Referer": src, "User-Agent": UA}
+            p = urlparse(src)
+            headers = {
+                "Referer": src,
+                "Origin": f"{p.scheme}://{p.netloc}",
+                "User-Agent": UA,
+            }
+            return media, headers
     return None
 
 
+def hls_variants(text, base):
+    """Return playlist URLs, best quality first, with (height, width)."""
+    if "#EXT-X-STREAM-INF" not in text:
+        return [(base, 0, 0)]
+    lines = text.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        bw = re.search(r"BANDWIDTH=(\d+)", line)
+        res = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+        for nxt in lines[i + 1:]:
+            if nxt.strip() and not nxt.startswith("#"):
+                out.append((
+                    int(bw.group(1)) if bw else 0,
+                    urljoin(base, nxt.strip()),
+                    int(res.group(2)) if res else 0,
+                    int(res.group(1)) if res else 0,
+                ))
+                break
+    out.sort(reverse=True)
+    return [(u, h, w) for _, u, h, w in out]
+
+
+def hls_download(master_url, headers, folder):
+    """Own HLS downloader using Chrome-like requests (when yt-dlp gets 403)."""
+    def get(u):
+        status, body = http_get(u, headers)
+        if status != 200:
+            raise Exception(f"HTTP {status}")
+        return body
+
+    master = get(master_url).decode("utf-8", "ignore")
+    last_error = None
+    for var_url, height, width in hls_variants(master, master_url):
+        ts_path = os.path.join(folder, "video.ts")
+        try:
+            text = master if var_url == master_url else get(var_url).decode("utf-8", "ignore")
+            if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
+                raise Exception("Encrypted stream not supported")
+            segs = [urljoin(var_url, l.strip()) for l in text.splitlines()
+                    if l.strip() and not l.startswith("#")]
+            if not segs:
+                raise Exception("No video segments found")
+            duration = sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", text))
+            init = re.search(r'#EXT-X-MAP:URI="([^"]+)"', text)
+
+            total = 0
+            with open(ts_path, "wb") as f:
+                if init:
+                    data = get(urljoin(var_url, init.group(1)))
+                    total += len(data)
+                    f.write(data)
+                for s in segs:
+                    data = get(s)
+                    total += len(data)
+                    if total > MAX_BYTES:
+                        raise Exception(f"Over {MAX_MB} MB")
+                    f.write(data)
+
+            out = os.path.join(folder, "video.mp4")
+            subprocess.run(
+                [FFMPEG, "-y", "-loglevel", "error", "-i", ts_path,
+                 "-c", "copy", "-bsf:a", "aac_adtstoasc", out],
+                check=True, timeout=900,
+            )
+            os.remove(ts_path)
+            if os.path.getsize(out) > MAX_BYTES:
+                raise Exception(f"Over {MAX_MB} MB")
+            return out, {"height": height, "width": width, "duration": duration}
+        except Exception as e:
+            last_error = e
+            for f in glob.glob(f"{folder}/*"):
+                os.remove(f)
+    raise Exception(f"HLS download failed: {last_error}")
+
+
 def download(url, folder):
+    # 1) Normal way first (works for YouTube, Instagram, etc.)
     try:
         return ytdlp_download(url, folder)
     except Exception as first_error:
@@ -181,8 +294,20 @@ def download(url, folder):
         if not resolved:
             raise first_error
         media_url, headers = resolved
-        return ytdlp_download(media_url, folder, headers=headers)
 
+    # 2) Hidden player link found: yt-dlp with proper headers
+    try:
+        return ytdlp_download(media_url, folder, headers=headers, use_impersonate=False)
+    except Exception:
+        pass
+
+    # 3) Own downloader (Chrome-like requests)
+    if ".m3u8" in media_url:
+        return hls_download(media_url, headers, folder)
+    raise Exception("Video link mila par download nahi ho paya.")
+
+
+# ---------------- Telegram bot ----------------
 
 async def on_start(event):
     await event.reply(
