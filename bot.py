@@ -5,6 +5,7 @@ import asyncio
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urljoin
 
 import imageio_ffmpeg
 from yt_dlp import YoutubeDL
@@ -12,13 +13,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeVideo
 
-try:
-    from yt_dlp.networking.impersonate import ImpersonateTarget
-    IMPERSONATE = ImpersonateTarget.from_str("chrome")
-except Exception:
-    IMPERSONATE = None
-
-# Values Render ke Environment variables se aayengi
+# Values Render ke Environment variables se aayengi (code mein kuch mat likhna)
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
@@ -53,7 +48,7 @@ def run_health_server():
     HTTPServer(("0.0.0.0", port), Ping).serve_forever()
 
 
-def download(url, folder):
+def ytdlp_download(url, folder, headers=None):
     last = len(HEIGHTS) - 1
     for i, h in enumerate(HEIGHTS):
         for f in glob.glob(f"{folder}/*"):
@@ -74,12 +69,8 @@ def download(url, folder):
             "ffmpeg_location": FFMPEG,
             "noplaylist": True,
             "quiet": True,
-            "extractor_args": {"generic": {"impersonate": [""]}},
             "max_filesize": MAX_BYTES,
         }
-        if IMPERSONATE:
-            opts["impersonate"] = IMPERSONATE
-
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
@@ -93,6 +84,104 @@ def download(url, folder):
                 return path, info
 
     raise Exception(f"Video is too large, even lowest quality is over {MAX_MB} MB.")
+
+
+UA = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+)
+MEDIA_RE = re.compile(
+    r"""(?:https?:)?//[^\s"'\\<>]+?\.(?:m3u8|mp4)(?:\?[^\s"'\\<>]*)?""", re.I
+)
+FILE_RE = re.compile(r"""file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", re.I)
+B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def fetch(url, referer=None):
+    headers = {"User-Agent": UA}
+    if referer:
+        headers["Referer"] = referer
+    try:
+        from curl_cffi import requests as cr
+        r = cr.get(url, headers=headers, impersonate="chrome", timeout=30)
+        return r.text
+    except ImportError:
+        import urllib.request
+        req = urllib.request.Request(url, headers=headers)
+        return urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+
+
+def unpack(source):
+    """Decode Dean Edwards p.a.c.k.e.d JavaScript (used by many players)."""
+    m = re.search(
+        r"\}\('(.*)',\s*(\d+),\s*(\d+),\s*'(.*?)'\.split\('\|'\)", source, re.S
+    )
+    if not m:
+        return ""
+    payload, radix, count, sym = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4).split("|")
+    payload = payload.replace("\\'", "'").replace("\\\\", "\\")
+
+    def to_base(n):
+        if n == 0:
+            return "0"
+        s = ""
+        while n:
+            s = B62[n % radix] + s
+            n //= radix
+        return s
+
+    table = {}
+    for i in range(count):
+        key = to_base(i)
+        table[key] = sym[i] if i < len(sym) and sym[i] else key
+    return re.sub(r"\b\w+\b", lambda x: table.get(x.group(0), x.group(0)), payload)
+
+
+def find_media(text, base):
+    found = FILE_RE.findall(text) + MEDIA_RE.findall(text)
+    for u in found:
+        u = u.replace("\\/", "/")
+        if u.startswith("//"):
+            u = "https:" + u
+        u = urljoin(base, u)
+        if ".m3u8" in u or ".mp4" in u:
+            return u
+    return None
+
+
+def resolve_embedded(page_url):
+    """Fallback: find the real video link hidden inside the page or its player iframe."""
+    try:
+        html = fetch(page_url)
+    except Exception:
+        return None
+
+    pages = [(page_url, html)]
+    frames = re.findall(r"""<iframe[^>]+?(?:src|data-src)=["']([^"']+)["']""", html, re.I)
+    frames = [urljoin(page_url, f) for f in frames if not f.startswith("about:")]
+    frames.sort(key=lambda f: 0 if re.search(r"lulu|/e/|embed|player", f, re.I) else 1)
+    for f in frames[:6]:
+        try:
+            pages.append((f, fetch(f, referer=page_url)))
+        except Exception:
+            continue
+
+    for src, text in pages:
+        media = find_media(text, src) or find_media(unpack(text), src)
+        if media:
+            return media, {"Referer": src, "User-Agent": UA}
+    return None
+
+
+def download(url, folder):
+    try:
+        return ytdlp_download(url, folder)
+    except Exception as first_error:
+        resolved = resolve_embedded(url)
+        if not resolved:
+            raise first_error
+        media_url, headers = resolved
+        return ytdlp_download(media_url, folder, headers=headers)
 
 
 async def on_start(event):
