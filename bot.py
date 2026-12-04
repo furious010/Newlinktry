@@ -208,6 +208,26 @@ def resolve_embedded(page_url):
     return None
 
 
+def aes_cbc_decrypt(data, key, iv):
+    """AES-128-CBC decrypt + remove PKCS7 padding (for encrypted HLS)."""
+    out = None
+    try:
+        from Cryptodome.Cipher import AES
+        out = AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+    except ImportError:
+        try:
+            from Crypto.Cipher import AES
+            out = AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+        except ImportError:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+            out = d.update(data) + d.finalize()
+    pad = out[-1] if out else 0
+    if 1 <= pad <= 16:
+        out = out[:-pad]
+    return out
+
+
 def hls_variants(text, base):
     """Return playlist URLs, best quality first, with (height, width)."""
     if "#EXT-X-STREAM-INF" not in text:
@@ -246,23 +266,46 @@ def hls_download(master_url, headers, folder):
         ts_path = os.path.join(folder, "video.ts")
         try:
             text = master if var_url == master_url else get(var_url).decode("utf-8", "ignore")
-            if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
-                raise Exception("Encrypted stream not supported")
-            segs = [urljoin(var_url, l.strip()) for l in text.splitlines()
-                    if l.strip() and not l.startswith("#")]
+            seq = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text)
+            seq = int(seq.group(1)) if seq else 0
+            cur_key = None
+            segs = []  # (segment_url, key_info, sequence_number)
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("#EXT-X-KEY"):
+                    method = re.search(r"METHOD=([^,]+)", line).group(1)
+                    if method == "NONE":
+                        cur_key = None
+                    elif method == "AES-128":
+                        uri = re.search(r'URI="([^"]+)"', line).group(1)
+                        ivm = re.search(r"IV=(0[xX][0-9a-fA-F]+)", line)
+                        cur_key = (urljoin(var_url, uri), ivm.group(1) if ivm else None)
+                    else:
+                        raise Exception(f"Unsupported encryption: {method}")
+                elif line and not line.startswith("#"):
+                    segs.append((urljoin(var_url, line), cur_key, seq))
+                    seq += 1
             if not segs:
                 raise Exception("No video segments found")
             duration = sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", text))
             init = re.search(r'#EXT-X-MAP:URI="([^"]+)"', text)
 
+            key_cache = {}
             total = 0
             with open(ts_path, "wb") as f:
                 if init:
                     data = get(urljoin(var_url, init.group(1)))
                     total += len(data)
                     f.write(data)
-                for s in segs:
-                    data = get(s)
+                for seg_url, key_info, seg_seq in segs:
+                    data = get(seg_url)
+                    if key_info:
+                        key_uri, iv_hex = key_info
+                        if key_uri not in key_cache:
+                            key_cache[key_uri] = get(key_uri)
+                        iv = (bytes.fromhex(iv_hex[2:].zfill(32)) if iv_hex
+                              else seg_seq.to_bytes(16, "big"))
+                        data = aes_cbc_decrypt(data, key_cache[key_uri], iv)
                     total += len(data)
                     if total > MAX_BYTES:
                         raise Exception(f"Over {MAX_MB} MB")
